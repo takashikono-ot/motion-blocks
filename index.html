@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#1e6f5c" />
+    <meta
+      name="description"
+      content="体幹の傾き、両手挙上、スクワットで操作する非接触型の落ちものパズル訓練アプリ"
+    />
+    <title>Balance Motion Blocks</title>
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div
+      id="localOpenNotice"
+      class="local-open-notice"
+      role="alert"
+      hidden
+    >
+      このアプリはブラウザで直接開くのではなく、`start_localhost.vbs` または `run.bat`
+      から起動してください。
+    </div>
+    <div class="page-shell">
+      <header class="hero">
+        <div>
+          <p class="eyebrow">介護予防向け Web トレーニングアプリ</p>
+          <h1>Balance Motion Blocks</h1>
+          <p class="hero-copy">
+            体幹の左右移動、両手挙上、軽いスクワットで操作する、
+            高齢者向けの非接触型落ちものパズルです。
+          </p>
+        </div>
+        <div class="hero-note">
+          <p>安全に試すために</p>
+          <p>
+            無理のない範囲で実施し、必要に応じて手すりや椅子を使用してください。
+            まずは短時間のプレイで動作確認する想定です。
+          </p>
+        </div>
+      </header>
+
+      <section class="toolbar" aria-label="ゲーム操作">
+        <button id="startButton" class="primary-button">セッション開始</button>
+        <button id="calibrateButton" class="secondary-button">姿勢を校正</button>
+        <button id="installButton" class="secondary-button" hidden>アプリとして追加</button>
+        <label class="select-wrap">
+          <span>プレイ姿勢</span>
+          <select id="stanceSelect">
+            <option value="standing">立位</option>
+            <option value="seated">座位</option>
+          </select>
+        </label>
+        <label class="select-wrap">
+          <span>ゲーム時間</span>
+          <select id="sessionDurationSelect">
+            <option value="120000">2分</option>
+            <option value="180000" selected>3分</option>
+            <option value="300000">5分</option>
+          </select>
+        </label>
+        <label class="toggle-wrap">
+          <input type="checkbox" id="debugToggle" />
+          <span>キーボード確認を有効化</span>
+        </label>
+      </section>
+
+      <main class="layout">
+        <section class="game-panel card">
+          <div class="panel-head">
+            <h2>プレイ画面</h2>
+            <div class="status-pills">
+              <span id="cameraStatus" class="pill">カメラ待機</span>
+              <span id="modelStatus" class="pill">モデル未初期化</span>
+              <span id="sessionStatus" class="pill accent">待機中</span>
+            </div>
+          </div>
+
+          <div class="game-stage">
+            <canvas
+              id="gameCanvas"
+              width="500"
+              height="800"
+              aria-label="落ちものパズルのプレイ画面"
+            ></canvas>
+            <div id="floatingFeedback" class="floating-feedback" aria-live="polite">
+              準備完了
+            </div>
+          </div>
+
+          <div class="safety-banner">
+            ゲーム時間は上のメニューで調整できます。疲れや違和感がある場合は、すぐに中断してください。
+          </div>
+        </section>
+
+        <aside class="side-panel">
+          <section class="card metrics-card">
+            <h2>ゲーム情報</h2>
+            <div class="metrics-grid">
+              <div>
+                <span class="metric-label">スコア</span>
+                <strong id="scoreValue">0</strong>
+              </div>
+              <div>
+                <span class="metric-label">消去ライン</span>
+                <strong id="linesValue">0</strong>
+              </div>
+              <div>
+                <span class="metric-label">レベル</span>
+                <strong id="levelValue">1</strong>
+              </div>
+              <div>
+                <span class="metric-label">残り時間</span>
+                <strong id="timerValue">03:00</strong>
+              </div>
+            </div>
+            <div class="next-wrap">
+              <div>
+                <p class="metric-label">次のブロック</p>
+                <canvas id="nextCanvas" width="180" height="180"></canvas>
+              </div>
+              <div class="gesture-legend">
+                <p>左に傾く: 左移動</p>
+                <p>右に傾く: 右移動</p>
+                <p>両手を上げる: 回転</p>
+                <p>軽くしゃがむ: 高速落下</p>
+              </div>
+            </div>
+          </section>
+
+          <section class="card camera-card">
+            <h2>身体動作の可視化</h2>
+            <div class="camera-stage">
+              <video id="cameraVideo" playsinline muted></video>
+              <canvas id="cameraOverlay" width="640" height="480"></canvas>
+            </div>
+            <div class="body-state">
+              <p><span>体幹の傾き</span><strong id="tiltState">未検出</strong></p>
+              <p><span>手の状態</span><strong id="handsState">未検出</strong></p>
+              <p><span>下肢の状態</span><strong id="squatState">未検出</strong></p>
+              <p><span>姿勢校正</span><strong id="calibrationState">未校正</strong></p>
+            </div>
+          </section>
+
+          <section class="card research-card">
+            <div class="panel-head compact">
+              <h2>研究ログ</h2>
+              <button id="exportButton" class="secondary-button">JSON を保存</button>
+            </div>
+            <div class="metrics-grid compact-grid">
+              <div>
+                <span class="metric-label">操作回数</span>
+                <strong id="operationsValue">0</strong>
+              </div>
+              <div>
+                <span class="metric-label">誤入力数</span>
+                <strong id="misinputsValue">0</strong>
+              </div>
+              <div>
+                <span class="metric-label">平均反応時間</span>
+                <strong id="reactionValue">0 ms</strong>
+              </div>
+              <div>
+                <span class="metric-label">プレイ時間</span>
+                <strong id="playTimeValue">0 s</strong>
+              </div>
+            </div>
+            <p class="footnote">
+              MediaPipe やカメラが使えない場合でも、キーボード確認を有効にすると
+              `←` `→` `↑` `↓` でゲーム挙動を検証できます。
+            </p>
+          </section>
+        </aside>
+      </main>
+    </div>
+
+    <script type="module" src="./main.js"></script>
+    <script>
+      if (window.location.protocol === "file:") {
+        const notice = document.getElementById("localOpenNotice");
+        if (notice) {
+          notice.hidden = false;
+        }
+      }
+    </script>
+  </body>
+</html>
