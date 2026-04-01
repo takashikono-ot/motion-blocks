@@ -5,9 +5,16 @@ import {
   HAND_ASSIST_WINDOW_MS,
   HAND_MODEL_URL,
   HAND_RAISE_MARGIN,
+  HIP_DROP_THRESHOLD_SEATED,
+  HIP_DROP_THRESHOLD_STANDING,
   MOVE_COOLDOWN_MS,
   POSE_MODEL_URL,
   ROTATE_HOLD_MS,
+  SHOULDER_DROP_THRESHOLD,
+  SQUAT_MIN_HIP_SCORE_SEATED,
+  SQUAT_MIN_HIP_SCORE_STANDING,
+  SQUAT_SIGNAL_SMOOTHING,
+  SQUAT_TRIGGER_SCORE,
   TILT_HOLD_MS,
   TILT_THRESHOLD,
 } from "./config.js";
@@ -39,6 +46,18 @@ function getPosePoints(result) {
   };
 }
 
+function smoothValue(current, target, factor) {
+  return current + (target - current) * factor;
+}
+
+function createSquatSignalState() {
+  return {
+    shoulder: 0,
+    hip: 0,
+    combined: 0,
+  };
+}
+
 export function createVisionController({
   video,
   overlayCanvas,
@@ -64,6 +83,7 @@ export function createVisionController({
       handsText: "未検出",
       squatText: "未検出",
     },
+    squatSignal: createSquatSignalState(),
     calibration: {
       status: "idle",
       startedAt: 0,
@@ -76,6 +96,7 @@ export function createVisionController({
 
   function resetTrackers() {
     trackers = createGestureTrackers();
+    state.squatSignal = createSquatSignalState();
   }
 
   async function ensureReady() {
@@ -142,7 +163,7 @@ export function createVisionController({
     } catch (error) {
       console.error(error);
       state.available = false;
-      state.modelStatus = "MediaPipe 読込失敗";
+      state.modelStatus = "MediaPipe 說込失敗";
       ui.setSystemStatus({ model: state.modelStatus });
       ui.showFeedback("MediaPipe の読込に失敗しました");
       return false;
@@ -207,6 +228,7 @@ export function createVisionController({
     state.calibration.startedAt = performance.now();
     state.calibration.samples = [];
     state.calibration.baseline = null;
+    state.squatSignal = createSquatSignalState();
     ui.showFeedback("姿勢を校正しています");
   }
 
@@ -232,6 +254,7 @@ export function createVisionController({
       shoulderY: sum.shoulderY / state.calibration.samples.length,
     };
     state.calibration.status = "ready";
+    state.squatSignal = createSquatSignalState();
     ui.showFeedback("校正が完了しました");
   }
 
@@ -318,6 +341,7 @@ export function createVisionController({
   function evaluateInputs({ gameRunning }) {
     const points = getPosePoints(state.latestPose);
     if (!points) {
+      state.squatSignal = createSquatSignalState();
       state.bodyState = {
         tiltText: "未検出",
         handsText: state.latestHands?.landmarks?.length
@@ -361,16 +385,39 @@ export function createVisionController({
     let squatRatio = 0;
     if (state.calibration.baseline) {
       const hipY = (points.leftHip.y + points.rightHip.y) / 2;
-      const kneeY = (points.leftKnee.y + points.rightKnee.y) / 2;
-      const travel = Math.max(0.04, state.calibration.baseline.kneeY - state.calibration.baseline.hipY);
-      squatRatio = (hipY - state.calibration.baseline.hipY) / travel;
-      const threshold = getStance() === "standing" ? 0.2 : 0.12;
-      squatActive = squatRatio > threshold;
+      const shoulderY = (points.leftShoulder.y + points.rightShoulder.y) / 2;
+      const shoulderDrop = Math.max(0, shoulderY - state.calibration.baseline.shoulderY);
+      const hipDrop = Math.max(0, hipY - state.calibration.baseline.hipY);
+      const standing = getStance() === "standing";
+      const hipThreshold = standing ? HIP_DROP_THRESHOLD_STANDING : HIP_DROP_THRESHOLD_SEATED;
+      const minHipScore = standing ? SQUAT_MIN_HIP_SCORE_STANDING : SQUAT_MIN_HIP_SCORE_SEATED;
+
+      const shoulderScore = Math.max(0, shoulderDrop / SHOULDER_DROP_THRESHOLD);
+      const hipScore = Math.max(0, hipDrop / hipThreshold);
+      state.squatSignal.shoulder = smoothValue(
+        state.squatSignal.shoulder,
+        shoulderScore,
+        SQUAT_SIGNAL_SMOOTHING
+      );
+      state.squatSignal.hip = smoothValue(
+        state.squatSignal.hip,
+        hipScore,
+        SQUAT_SIGNAL_SMOOTHING
+      );
+      state.squatSignal.combined =
+        state.squatSignal.shoulder * 0.62 + state.squatSignal.hip * 0.38;
+
+      squatRatio = Math.min(1.8, state.squatSignal.combined);
+      squatActive =
+        state.squatSignal.combined >= SQUAT_TRIGGER_SCORE &&
+        state.squatSignal.hip >= minHipScore;
+    } else {
+      state.squatSignal = createSquatSignalState();
     }
 
     const squatText = state.calibration.baseline
       ? squatActive
-        ? `低下 ${Math.round(squatRatio * 100)}%`
+        ? `下降 ${Math.round(squatRatio * 100)}%`
         : `待機 ${Math.round(Math.max(0, squatRatio) * 100)}%`
       : "校正待ち";
 

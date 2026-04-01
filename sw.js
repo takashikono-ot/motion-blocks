@@ -1,4 +1,4 @@
-const CACHE_NAME = "balance-motion-blocks-v2";
+const CACHE_NAME = "balance-motion-blocks-v3";
 const APP_SHELL = [
   "./",
   "./index.html",
