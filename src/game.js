@@ -275,6 +275,8 @@ export function createGameEngine({ onFeedback, onSound, onGameEvent, getSessionM
     }
 
     state.fastDropUntil = now + ACTION_COOLDOWN_MS + 280;
+    stepDrop(now);
+    state.dropAccumulator = 0;
     onFeedback?.("高速落下");
     onSound?.("fast-drop");
     return { ok: true, operation: "fast-drop" };

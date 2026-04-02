@@ -11,6 +11,9 @@ import {
   POSE_MODEL_URL,
   ROTATE_HOLD_MS,
   SHOULDER_DROP_THRESHOLD,
+  SQUAT_COMPRESSION_THRESHOLD_SEATED,
+  SQUAT_COMPRESSION_THRESHOLD_STANDING,
+  SQUAT_MIN_COMPRESSION_SCORE,
   SQUAT_MIN_HIP_SCORE_SEATED,
   SQUAT_MIN_HIP_SCORE_STANDING,
   SQUAT_SIGNAL_SMOOTHING,
@@ -54,7 +57,31 @@ function createSquatSignalState() {
   return {
     shoulder: 0,
     hip: 0,
+    compression: 0,
     combined: 0,
+  };
+}
+
+function getMedian(values) {
+  const sorted = [...values].sort((left, right) => left - right);
+  const middle = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) {
+    return sorted[middle];
+  }
+  return (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+const CALIBRATION_TARGET_SAMPLES = 10;
+const CALIBRATION_MIN_SAMPLES = 5;
+const CALIBRATION_MIN_DURATION_MS = 700;
+const CALIBRATION_MAX_DURATION_MS = 1800;
+const BASELINE_ADAPT_FACTOR = 0.06;
+
+function createCalibrationSample(points) {
+  return {
+    hipY: (points.leftHip.y + points.rightHip.y) / 2,
+    kneeY: (points.leftKnee.y + points.rightKnee.y) / 2,
+    shoulderY: (points.leftShoulder.y + points.rightShoulder.y) / 2,
   };
 }
 
@@ -163,7 +190,7 @@ export function createVisionController({
     } catch (error) {
       console.error(error);
       state.available = false;
-      state.modelStatus = "MediaPipe 說込失敗";
+      state.modelStatus = "MediaPipe 読込失敗";
       ui.setSystemStatus({ model: state.modelStatus });
       ui.showFeedback("MediaPipe の読込に失敗しました");
       return false;
@@ -229,29 +256,28 @@ export function createVisionController({
     state.calibration.samples = [];
     state.calibration.baseline = null;
     state.squatSignal = createSquatSignalState();
-    ui.showFeedback("姿勢を校正しています");
+    ui.showFeedback("1秒ほどまっすぐ立ってください");
   }
 
-  function finalizeCalibration() {
+  function finalizeCalibration(fallbackSample = null) {
+    if (!state.calibration.samples.length && fallbackSample) {
+      state.calibration.samples.push(fallbackSample);
+    }
+
     if (!state.calibration.samples.length) {
       state.calibration.status = "idle";
       ui.showFeedback("姿勢が検出できませんでした");
       return;
     }
 
-    const sum = state.calibration.samples.reduce(
-      (accumulator, sample) => ({
-        hipY: accumulator.hipY + sample.hipY,
-        kneeY: accumulator.kneeY + sample.kneeY,
-        shoulderY: accumulator.shoulderY + sample.shoulderY,
-      }),
-      { hipY: 0, kneeY: 0, shoulderY: 0 }
-    );
+    const hipSamples = state.calibration.samples.map((sample) => sample.hipY);
+    const kneeSamples = state.calibration.samples.map((sample) => sample.kneeY);
+    const shoulderSamples = state.calibration.samples.map((sample) => sample.shoulderY);
 
     state.calibration.baseline = {
-      hipY: sum.hipY / state.calibration.samples.length,
-      kneeY: sum.kneeY / state.calibration.samples.length,
-      shoulderY: sum.shoulderY / state.calibration.samples.length,
+      hipY: getMedian(hipSamples),
+      kneeY: getMedian(kneeSamples),
+      shoulderY: getMedian(shoulderSamples),
     };
     state.calibration.status = "ready";
     state.squatSignal = createSquatSignalState();
@@ -263,17 +289,62 @@ export function createVisionController({
       return;
     }
 
-    const hipY = (points.leftHip.y + points.rightHip.y) / 2;
-    const kneeY = (points.leftKnee.y + points.rightKnee.y) / 2;
-    const shoulderY = (points.leftShoulder.y + points.rightShoulder.y) / 2;
-    state.calibration.samples.push({ hipY, kneeY, shoulderY });
+    const sample = createCalibrationSample(points);
+    const shoulderDiff = Math.abs(points.leftShoulder.y - points.rightShoulder.y);
+    const handsRaised =
+      points.leftWrist.y < points.leftShoulder.y + HAND_RAISE_MARGIN &&
+      points.rightWrist.y < points.rightShoulder.y + HAND_RAISE_MARGIN;
+    const legGap = sample.kneeY - sample.hipY;
+    const minGap = getStance() === "standing" ? 0.06 : 0.035;
+    const neutralPose = shoulderDiff <= TILT_THRESHOLD * 1.8 && !handsRaised && legGap >= minGap;
 
+    if (neutralPose) {
+      state.calibration.samples.push(sample);
+    }
+
+    const elapsed = performance.now() - state.calibration.startedAt;
     if (
-      performance.now() - state.calibration.startedAt > 1200 &&
-      state.calibration.samples.length >= 10
+      state.calibration.samples.length >= CALIBRATION_TARGET_SAMPLES &&
+      elapsed >= CALIBRATION_MIN_DURATION_MS
     ) {
       finalizeCalibration();
+      return;
     }
+
+    if (elapsed >= CALIBRATION_MAX_DURATION_MS) {
+      if (state.calibration.samples.length >= CALIBRATION_MIN_SAMPLES) {
+        finalizeCalibration();
+      } else {
+        finalizeCalibration(sample);
+      }
+    }
+  }
+
+  function adaptBaseline(points, { handsUp, shoulderDiff, squatScore, squatActive }) {
+    if (!state.calibration.baseline || state.calibration.status !== "ready") {
+      return;
+    }
+
+    if (handsUp || squatActive || squatScore > 0.3 || Math.abs(shoulderDiff) > TILT_THRESHOLD * 1.4) {
+      return;
+    }
+
+    const sample = createCalibrationSample(points);
+    state.calibration.baseline.hipY = smoothValue(
+      state.calibration.baseline.hipY,
+      sample.hipY,
+      BASELINE_ADAPT_FACTOR
+    );
+    state.calibration.baseline.kneeY = smoothValue(
+      state.calibration.baseline.kneeY,
+      sample.kneeY,
+      BASELINE_ADAPT_FACTOR
+    );
+    state.calibration.baseline.shoulderY = smoothValue(
+      state.calibration.baseline.shoulderY,
+      sample.shoulderY,
+      BASELINE_ADAPT_FACTOR
+    );
   }
 
   function processSustainedGesture(name, active, holdMs, cooldownMs, onTrigger, reason) {
@@ -314,7 +385,7 @@ export function createVisionController({
       if (
         !tracker.triggered &&
         now >= tracker.cooldownUntil &&
-        now - tracker.startedAt >= holdMs
+        now - tracker.startedAt + DETECTION_INTERVAL_MS >= holdMs
       ) {
         const reactionMs = now - tracker.startedAt;
         onTrigger(reactionMs);
@@ -385,15 +456,26 @@ export function createVisionController({
     let squatRatio = 0;
     if (state.calibration.baseline) {
       const hipY = (points.leftHip.y + points.rightHip.y) / 2;
+      const kneeY = (points.leftKnee.y + points.rightKnee.y) / 2;
       const shoulderY = (points.leftShoulder.y + points.rightShoulder.y) / 2;
+
       const shoulderDrop = Math.max(0, shoulderY - state.calibration.baseline.shoulderY);
       const hipDrop = Math.max(0, hipY - state.calibration.baseline.hipY);
+      const baselineGap = Math.max(0.03, state.calibration.baseline.kneeY - state.calibration.baseline.hipY);
+      const currentGap = Math.max(0.01, kneeY - hipY);
+      const compression = Math.max(0, baselineGap - currentGap);
+
       const standing = getStance() === "standing";
       const hipThreshold = standing ? HIP_DROP_THRESHOLD_STANDING : HIP_DROP_THRESHOLD_SEATED;
+      const compressionThreshold = standing
+        ? SQUAT_COMPRESSION_THRESHOLD_STANDING
+        : SQUAT_COMPRESSION_THRESHOLD_SEATED;
       const minHipScore = standing ? SQUAT_MIN_HIP_SCORE_STANDING : SQUAT_MIN_HIP_SCORE_SEATED;
 
       const shoulderScore = Math.max(0, shoulderDrop / SHOULDER_DROP_THRESHOLD);
       const hipScore = Math.max(0, hipDrop / hipThreshold);
+      const compressionScore = Math.max(0, compression / compressionThreshold);
+
       state.squatSignal.shoulder = smoothValue(
         state.squatSignal.shoulder,
         shoulderScore,
@@ -404,27 +486,49 @@ export function createVisionController({
         hipScore,
         SQUAT_SIGNAL_SMOOTHING
       );
+      state.squatSignal.compression = smoothValue(
+        state.squatSignal.compression,
+        compressionScore,
+        SQUAT_SIGNAL_SMOOTHING
+      );
       state.squatSignal.combined =
-        state.squatSignal.shoulder * 0.62 + state.squatSignal.hip * 0.38;
+        state.squatSignal.shoulder * 0.16 +
+        state.squatSignal.hip * 0.28 +
+        state.squatSignal.compression * 0.56;
 
-      squatRatio = Math.min(1.8, state.squatSignal.combined);
+      squatRatio = Math.min(2, state.squatSignal.combined);
+      const strongCompression =
+        state.squatSignal.compression >= 0.95 &&
+        state.squatSignal.hip >= minHipScore * 0.7;
       squatActive =
-        state.squatSignal.combined >= SQUAT_TRIGGER_SCORE &&
-        state.squatSignal.hip >= minHipScore;
+        ((state.squatSignal.combined >= SQUAT_TRIGGER_SCORE &&
+          (state.squatSignal.hip >= minHipScore ||
+            state.squatSignal.compression >= SQUAT_MIN_COMPRESSION_SCORE)) ||
+          strongCompression);
     } else {
       state.squatSignal = createSquatSignalState();
     }
 
-    const squatText = state.calibration.baseline
-      ? squatActive
-        ? `下降 ${Math.round(squatRatio * 100)}%`
-        : `待機 ${Math.round(Math.max(0, squatRatio) * 100)}%`
-      : "校正待ち";
+    adaptBaseline(points, {
+      handsUp,
+      shoulderDiff,
+      squatScore: squatRatio,
+      squatActive,
+    });
+
+    const squatText =
+      state.calibration.status === "collecting"
+        ? "校正中"
+        : state.calibration.baseline
+          ? squatActive
+            ? `下降 ${Math.round(squatRatio * 100)}%`
+            : `待機 ${Math.round(Math.max(0, squatRatio) * 100)}%`
+          : "校正待ち";
 
     state.bodyState = { tiltText, handsText, squatText };
     ui.renderBodyState(state.bodyState);
 
-    if (!gameRunning) {
+    if (!gameRunning || state.calibration.status === "collecting") {
       return;
     }
 
